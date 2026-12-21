@@ -1,0 +1,88 @@
+name: Idle Clans Gemstone Upgrade Analyzer
+
+on:
+  schedule:
+    # Run automatically every 10 minutes
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      refresh_ids:
+        description: "Explicitly download /api/Items/metadata and refresh ids.json"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: gemstone-upgrade-analyzer
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Explicitly refresh item IDs (manual dispatch only)
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_ids == true
+        run: python analyzer.py --refresh-ids
+
+      - name: Run gemstone upgrade profit analysis
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          MIN_PROFIT: ${{ vars.MIN_PROFIT || '100000' }}
+          ALERT_COOLDOWN_HOURS: ${{ vars.ALERT_COOLDOWN_HOURS || '6' }}
+          ALLOW_UNVERIFIED_ALERTS: ${{ vars.ALLOW_UNVERIFIED_ALERTS || 'false' }}
+          API_MAX_RETRIES: ${{ vars.API_MAX_RETRIES || '3' }}
+          API_TIMEOUT_SECONDS: ${{ vars.API_TIMEOUT_SECONDS || '15' }}
+          ENABLE_COMPREHENSIVE_VERIFICATION: ${{ vars.ENABLE_COMPREHENSIVE_VERIFICATION || 'true' }}
+          MAX_VERIFY_OPPORTUNITIES: ${{ vars.MAX_VERIFY_OPPORTUNITIES || '20' }}
+        run: python analyzer.py
+
+      - name: Upload CSV and JSON reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemstone-upgrade-reports-${{ github.run_number }}
+          path: |
+            results/results.csv
+            results/results.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Commit updated state files if changed
+        run: |
+          set -euo pipefail
+          FILES_TO_CHECK="alert_state.json"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.refresh_ids }}" = "true" ]; then
+            FILES_TO_CHECK="alert_state.json ids.json item_catalogue.json"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- $FILES_TO_CHECK
+          if git diff --cached --quiet; then
+            echo "No state changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore: update analyzer state [skip ci]"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
